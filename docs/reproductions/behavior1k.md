@@ -110,13 +110,88 @@ test set.
 - **Max steps:** 5000 default (or 2× human demo length when configured;
   see `learning/eval.py` for the dataset-driven path).
 
+## Isaac Sim / BEHAVIOR-1K Version Selection
+
+`Dockerfile.behavior1k` parameterizes the whole stack as build args
+(`ISAAC_SIM_VERSION`, `PYTHON_VERSION`, `TORCH_VERSION`/`TORCH_BACKEND`,
+`BEHAVIOR1K_REPO`/`BEHAVIOR1K_REF`), but they only work in matched sets:
+Isaac Sim wheels are tied to one CPython ABI, and OmniGibson
+hard-asserts the Isaac Sim version against its `KIT_FILES` whitelist in
+`omnigibson/simulator.py`.
+
+| combo | Isaac Sim | Python | torch | BEHAVIOR-1K |
+|---|---|---|---|---|
+| default | 6.0.1.0 | 3.12 | 2.7.0 (cu128) | 6.0.1-capable fork via `--behavior1k-src` |
+| upstream v3.9.x | 5.1.0.0 | 3.11 | 2.7.0 (cu128) | `v3.9.1` |
+| legacy (recorded results below) | 4.5.0.0 | 3.10.14 | 2.6.0 (cu124) | `v3.7.2` |
+
+No stock StanfordVL release supports Isaac Sim 6.0.x yet (v3.9.1
+whitelists only 5.1.0), so the default expects a BEHAVIOR-1K tree
+carrying a 6.0.1 kit file + compat shims, supplied as a local checkout:
+
+```bash
+docker/build.sh behavior1k --accept-license behavior1k \
+    --behavior1k-src ~/workspace/BEHAVIOR-1K
+```
+
+`--behavior1k-src` stages a `git archive HEAD` of the checkout (tracked
+files only — no `.git`, no untracked datasets) into the Dockerfile's
+`behavior1k-src` build context, replacing the default `git clone`.
+Uncommitted changes are not included — commit first.
+
+The legacy combo that produced the recorded results below:
+
+```bash
+docker/build.sh behavior1k --accept-license behavior1k \
+    --build-arg ISAAC_SIM_VERSION=4.5.0.0 \
+    --build-arg PYTHON_VERSION=3.10.14 \
+    --build-arg TORCH_VERSION=2.6.0 --build-arg TORCHVISION_VERSION=0.21.0 \
+    --build-arg TORCHAUDIO_VERSION=2.6.0 --build-arg TORCH_BACKEND=cu124 \
+    --build-arg BEHAVIOR1K_REF=v3.7.2
+```
+
+`vla_eval.benchmarks.behavior1k` supports both API generations at
+runtime (v3.9 moved `omnigibson.learning.utils.eval_utils` →
+`omnigibson.eval.utils.eval_utils` and `gello.robots.sim_robot.og_teleop_*`
+→ `gello.utils.og_teleop_*`, replaced `generate_robot_config` with a
+checked-in `eval/r1pro.yaml`, and switched to the
+`2026-challenge-task-instances` dataset layout with train/public_test/
+hidden_test splits — see the `task_instance_mode` benchmark param).
+
+## Host Requirements / Known Issues
+
+- **NVIDIA driver branch vs Isaac Sim version.**  R590-branch drivers
+  (595.x) segfault Isaac Sim 4.5 *and* 5.1 in `librtx.scenedb.plugin.so`
+  right after `app ready`, preceded by a `SceneDbContext : TLAS limit :
+  valid true, within: false` warning ([#651](https://github.com/isaac-sim/IsaacSim/issues/651),
+  [#537](https://github.com/isaac-sim/IsaacSim/issues/537); NVIDIA's
+  validated Linux driver for 4.5/5.1 is the R580 branch).  Isaac Sim
+  6.0.1 runs fine on 595.x — that driver mismatch is the main reason to
+  pick the 6.0.1 default over the older combos.  The driver comes from
+  the host, so switching combos needs an image rebuild but no host
+  change (and vice versa).
+- **Do not use a bare `python=3.10` for the legacy combo.**  Pass
+  `PYTHON_VERSION=3.10.14` exactly: the 3.10.20 conda-forge rebuild
+  (Jun 2026, GCC 14.3) is miscompiled: ~30-40% of processes fail
+  nondeterministically with corruption-style errors (`ValueError: too
+  many values to unpack (expected 0)` from `re.compile`, random
+  TypeErrors), which kills the `import omnigibson` chain via torch
+  inductor's hipify regexes.
+
 ## How to Reproduce (zero-action baseline, 1 task, 2000 step cap)
 
 ```bash
 # 1. Build the image (heavy: ~17 min, 23.5 GB).
 #    The behavior1k Dockerfile is gated behind a licence opt-in
 #    (NVIDIA Omniverse EULA — https://docs.omniverse.nvidia.com/eula/).
-docker/build.sh behavior1k --accept-license behavior1k
+#    This is the legacy Isaac Sim 4.5.0 combo the recorded results used —
+#    see "Isaac Sim / BEHAVIOR-1K Version Selection" above for the
+#    default 6.0.1 stack and the extra --build-arg pins this needs.
+docker/build.sh behavior1k --accept-license behavior1k \
+    --build-arg ISAAC_SIM_VERSION=4.5.0.0 --build-arg PYTHON_VERSION=3.10.14 \
+    --build-arg TORCH_VERSION=2.6.0 --build-arg TORCHVISION_VERSION=0.21.0 \
+    --build-arg TORCHAUDIO_VERSION=2.6.0 --build-arg TORCH_BACKEND=cu124 \
+    --build-arg BEHAVIOR1K_REF=v3.7.2
 
 # 2. Start the zero-action baseline server.
 uv run --script src/vla_eval/model_servers/behavior1k_baseline.py \
@@ -181,10 +256,13 @@ can't be answered.
    is applied during reset.
 3. Config validation: `vla-eval test --validate` reports **63/63 configs
    valid.**
-4. **Docker image builds end-to-end** (`docker/Dockerfile.behavior1k`,
-   ~17 min, 22.8 GB).  Layers: `numpy<2 setuptools<=79` → torch 2.6.0
-   cu124 → isaacsim 4.5.0 + extscache → BEHAVIOR-1K v3.7.2 (bddl3,
-   OmniGibson[eval], joylo) → cffi 1.17.1 force-reinstall → harness.
+4. **Docker image builds end-to-end** (`docker/Dockerfile.behavior1k`
+   with the legacy 4.5.0 build args, ~17 min, 22.8 GB).  Layers:
+   `numpy<2 setuptools<=79` → torch 2.6.0 cu124 → isaacsim 4.5.0 +
+   extscache → BEHAVIOR-1K v3.7.2 (bddl3, OmniGibson[eval], joylo) →
+   cffi 1.17.1 force-reinstall → harness.  The default 6.0.1 combo and
+   the v3.9 dual-API benchmark path have **not** yet been verified
+   end-to-end.
 5. **Inside the built image, every import the benchmark depends on
    resolves**: `omnigibson.macros`, `omnigibson.envs.env_wrapper`,
    `omnigibson.learning.utils.eval_utils`,

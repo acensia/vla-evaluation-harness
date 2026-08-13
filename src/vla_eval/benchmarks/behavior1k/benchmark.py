@@ -7,7 +7,8 @@ R1Pro mobile-manipulation robot.
 References:
     - https://behavior.stanford.edu
     - https://github.com/StanfordVL/BEHAVIOR-1K
-    - OmniGibson/omnigibson/learning/eval.py (official Evaluator)
+    - OmniGibson/omnigibson/learning/eval.py (official Evaluator, ≤ v3.7.x)
+    - OmniGibson/omnigibson/eval/evaluator.py (official Evaluator, v3.9+)
 
 Key facts:
     - Robot: R1Pro (23-D absolute joint-position action space).
@@ -121,6 +122,33 @@ def _humanize(task_name: str) -> str:
     return task_name.replace("_", " ")
 
 
+def _import_eval_utils() -> Any:
+    """Import the official eval helpers across BEHAVIOR-1K versions.
+
+    v3.9 moved ``omnigibson.learning.utils.eval_utils`` to ``omnigibson.eval.utils.eval_utils``.
+    The symbols we use (``generate_basic_environment_config``, ``flatten_obs_dict``,
+    ``PROPRIOCEPTION_INDICES``) kept their signatures across the move.
+    """
+    try:
+        from omnigibson.eval.utils import eval_utils  # v3.9+
+    except ImportError:
+        from omnigibson.learning.utils import eval_utils  # ≤ v3.7.x
+    return eval_utils
+
+
+def _import_og_teleop() -> tuple[Any, Any]:
+    """Import gello's teleop helpers across BEHAVIOR-1K versions.
+
+    v3.9 moved ``gello.robots.sim_robot.og_teleop_{cfg,utils}`` to ``gello.utils.og_teleop_{cfg,utils}``.
+    Returns ``(og_teleop_cfg, og_teleop_utils)``.
+    """
+    try:
+        from gello.utils import og_teleop_cfg, og_teleop_utils  # v3.9+
+    except ImportError:
+        from gello.robots.sim_robot import og_teleop_cfg, og_teleop_utils  # ≤ v3.7.x
+    return og_teleop_cfg, og_teleop_utils
+
+
 class Behavior1KBenchmark(StepBenchmark):
     """BEHAVIOR-1K (OmniGibson) household-activity benchmark.
 
@@ -162,6 +190,9 @@ class Behavior1KBenchmark(StepBenchmark):
                 - ``int`` — fix the same instance for every episode.
                 - ``list[int]`` — sweep instances; episode ``i`` uses ``ids[i % len(ids)]``.  Use
                   this to reproduce the challenge protocol (50 tasks × 10 instances).
+        task_instance_mode: Instance split to load from — ``train``, ``public_test`` (default) or
+            ``hidden_test``.  Only consulted on BEHAVIOR-1K v3.9+ (the 2026-challenge dataset splits
+            instances by mode); ≤ v3.7.x has a single instance directory and ignores this.
     """
 
     _ALL_RECORD_FIELDS = frozenset({"reward", "done", "terminated", "truncated", "success"})
@@ -175,6 +206,7 @@ class Behavior1KBenchmark(StepBenchmark):
         camera_names: list[str] | None = None,
         env_wrapper_target: str = "omnigibson.envs.env_wrapper.EnvironmentWrapper",
         task_instance_id: int | list[int] | None = None,
+        task_instance_mode: str = "public_test",
     ) -> None:
         super().__init__()
         if tasks is not None:
@@ -200,6 +232,8 @@ class Behavior1KBenchmark(StepBenchmark):
                 raise ValueError("task_instance_id list must not be empty")
             self._task_instance_ids = [int(i) for i in task_instance_id]
 
+        self._task_instance_mode = task_instance_mode
+
         self._env: Any = None
         self._current_task_name: str | None = None
         self._available_tasks: dict[str, Any] | None = None
@@ -212,8 +246,9 @@ class Behavior1KBenchmark(StepBenchmark):
         """First-time import + side-effect setup for OmniGibson."""
         if self._available_tasks is not None:
             return
-        from gello.robots.sim_robot.og_teleop_utils import load_available_tasks
         from omnigibson.macros import gm, macros
+
+        _, og_teleop_utils = _import_og_teleop()
 
         # Match the official challenge eval defaults from learning/eval.py.
         # ``HEADLESS=True`` is critical: without it Isaac Sim tries to start
@@ -225,12 +260,13 @@ class Behavior1KBenchmark(StepBenchmark):
             macros.robots.manipulation_robot.GRASP_WINDOW = 0.75
 
         self._ensure_assets(Path(gm.DATA_PATH))
-        self._available_tasks = load_available_tasks()
+        self._available_tasks = og_teleop_utils.load_available_tasks()
         missing = [t for t in self._task_names if t not in self._available_tasks]
         if missing:
             raise RuntimeError(
                 f"BEHAVIOR-1K tasks not available in installed dataset: {missing}. "
-                "Check that the 2025-challenge-task-instances data is mounted at gm.DATA_PATH."
+                "Check that the challenge task-instance data (2025-challenge-task-instances for "
+                "BEHAVIOR-1K ≤ v3.7.x, 2026-challenge-task-instances for v3.9+) is mounted at gm.DATA_PATH."
             )
 
     def _ensure_assets(self, data_path: Path) -> None:
@@ -239,8 +275,9 @@ class Behavior1KBenchmark(StepBenchmark):
         First call on a fresh host prompts for licence acceptance and runs OmniGibson's three
         ``download_*`` helpers.  Idempotent: a populated directory short-circuits via the marker check.
         """
-        marker = data_path / "2025-challenge-task-instances"
-        if marker.exists():
+        # v3.9+ trees ship the 2026 challenge instances; ≤ v3.7.x the 2025 ones.
+        markers = ("2026-challenge-task-instances", "2025-challenge-task-instances")
+        if any((data_path / m).exists() for m in markers):
             return
         ensure_license(
             "behavior-dataset-tos",
@@ -248,16 +285,16 @@ class Behavior1KBenchmark(StepBenchmark):
             description="BEHAVIOR Dataset ToS (one-time, ~35 GiB download).",
         )
         data_path.mkdir(parents=True, exist_ok=True)
-        from omnigibson.utils.asset_utils import (
-            download_2025_challenge_task_instances,
-            download_behavior_1k_assets,
-            download_omnigibson_robot_assets,
-        )
+        from omnigibson.utils import asset_utils
+
+        download_instances = getattr(asset_utils, "download_2026_challenge_task_instances", None)
+        if download_instances is None:
+            download_instances = asset_utils.download_2025_challenge_task_instances
 
         logger.info("Fetching BEHAVIOR-1K assets into %s", data_path)
-        download_omnigibson_robot_assets()
-        download_behavior_1k_assets(accept_license=True)
-        download_2025_challenge_task_instances()
+        asset_utils.download_omnigibson_robot_assets()
+        asset_utils.download_behavior_1k_assets(accept_license=True)
+        download_instances()
 
     def _make_env(self, task_name: str) -> Any:
         """Build a fresh OmniGibson env for *task_name*."""
@@ -281,35 +318,31 @@ class Behavior1KBenchmark(StepBenchmark):
 
     def _make_env_inner(self, task_name: str) -> Any:
         import omnigibson as og
-        from gello.robots.sim_robot.og_teleop_cfg import DISABLED_TRANSITION_RULES
-        from gello.robots.sim_robot.og_teleop_utils import (
-            augment_rooms,
-            generate_robot_config,
-            get_task_relevant_room_types,
-        )
         from hydra.utils import instantiate
         from omegaconf import OmegaConf
-        from omnigibson.learning.utils.eval_utils import (
-            PROPRIOCEPTION_INDICES,
-            generate_basic_environment_config,
-        )
+
+        og_teleop_cfg, og_teleop_utils = _import_og_teleop()
+        eval_utils = _import_eval_utils()
 
         # The official eval disables a curated set of transition rules to match the data-collection setup.
-        for rule in DISABLED_TRANSITION_RULES:
+        for rule in og_teleop_cfg.DISABLED_TRANSITION_RULES:
             rule.ENABLED = False
 
         assert self._available_tasks is not None
         task_cfg = self._available_tasks[task_name][0]
-        cfg = generate_basic_environment_config(task_name=task_name, task_cfg=task_cfg)
+        cfg = eval_utils.generate_basic_environment_config(task_name=task_name, task_cfg=task_cfg)
 
         if self._partial_scene_load:
-            relevant_rooms = get_task_relevant_room_types(activity_name=task_name)
-            relevant_rooms = augment_rooms(relevant_rooms, task_cfg["scene_model"], task_name)
+            relevant_rooms = og_teleop_utils.get_task_relevant_room_types(activity_name=task_name)
+            relevant_rooms = og_teleop_utils.augment_rooms(relevant_rooms, task_cfg["scene_model"], task_name)
             cfg["scene"]["load_room_types"] = relevant_rooms
 
-        cfg["robots"] = [generate_robot_config(task_name=task_name, task_cfg=task_cfg)]
-        cfg["robots"][0]["obs_modalities"] = ["proprio", "rgb"]
-        cfg["robots"][0]["proprio_obs"] = list(PROPRIOCEPTION_INDICES["R1Pro"].keys())
+        robot_cfg = self._generate_robot_config(og_teleop_utils, task_name=task_name, task_cfg=task_cfg)
+        # Same key set as r1pro.yaml's ``proprio_obs`` on v3.9+; on ≤ v3.7.x this mirrors the
+        # official eval's overrides.
+        robot_cfg["obs_modalities"] = ["proprio", "rgb"]
+        robot_cfg["proprio_obs"] = list(eval_utils.PROPRIOCEPTION_INDICES["R1Pro"].keys())
+        cfg["robots"] = [robot_cfg]
 
         if self._max_steps is not None:
             cfg["task"]["termination_config"]["max_steps"] = self._max_steps
@@ -319,6 +352,35 @@ class Behavior1KBenchmark(StepBenchmark):
         wrapper_cfg = OmegaConf.create({"_target_": self._env_wrapper_target})
         env = instantiate(wrapper_cfg, env=env)
         return env
+
+    @staticmethod
+    def _generate_robot_config(og_teleop_utils: Any, task_name: str, task_cfg: dict) -> dict:
+        """Build the R1Pro robot config across BEHAVIOR-1K versions.
+
+        ≤ v3.7.x ships ``og_teleop_utils.generate_robot_config(task_name=..., task_cfg=...)``.
+        v3.9 repurposed that helper for teleop (new required ``robot_type``/``robot_name`` params)
+        and moved the eval robot config into a checked-in ``omnigibson/eval/r1pro.yaml``, with the
+        task-specific start pose injected from ``task_cfg`` — mirroring the official
+        ``Evaluator._build_robot_config``.
+        """
+        import inspect
+
+        fn = getattr(og_teleop_utils, "generate_robot_config", None)
+        if fn is not None and "robot_type" not in inspect.signature(fn).parameters:
+            return fn(task_name=task_name, task_cfg=task_cfg)  # ≤ v3.7.x
+
+        import omnigibson.eval as og_eval
+        from omegaconf import OmegaConf
+
+        yaml_path = Path(og_eval.__file__).parent / "r1pro.yaml"
+        robot_cfg = OmegaConf.to_container(OmegaConf.load(yaml_path), resolve=True)
+        assert isinstance(robot_cfg, dict)
+        # The ``eval:`` block (camera role names etc.) is Evaluator-side config, not part of the
+        # og.Environment robot spec.
+        robot_cfg.pop("eval", None)
+        robot_cfg["position"] = task_cfg["robot_start_position"]
+        robot_cfg["orientation"] = task_cfg["robot_start_orientation"]
+        return robot_cfg
 
     # ------------------------------------------------------------------
     # Benchmark ABC
@@ -356,13 +418,19 @@ class Behavior1KBenchmark(StepBenchmark):
     def _load_task_instance(self, instance_id: int) -> Any:
         """Apply per-instance object/robot state JSON, then re-fetch obs.
 
-        Ports the v3.7.2 ``Evaluator.load_task_instance`` (public-test branch).  Reads
-        ``<get_task_instance_path(scene)>/json/<scene>_task_<activity>_instances/<...>-tro_state.json``
-        and pushes the recorded object/robot state into the running env.
+        Ports the official ``Evaluator.load_task_instance`` (public-test branch), supporting both
+        dataset layouts:
 
-        Compatible only with the v3.7.2 OmniGibson API: uses ``robot.model_name``,
-        ``entity.is_system`` / ``entity.exists``.
+        - ≤ v3.7.x: ``get_task_instance_path(scene)`` returns a directory; the tro_state JSON lives
+          at ``json/<scene>_task_<activity>_instances/<...>-tro_state.json`` beneath it.
+        - v3.9+: ``get_task_instance_path(scene, rel, mode=...)`` resolves the full path itself
+          (2026-challenge layout, ``mode`` ∈ train/public_test/hidden_test) and returns ``None``
+          when the instance is absent.
+
+        Not ported from the v3.9 Evaluator: the light-toggle synchronizer it engages for the
+        ``turning_out_all_lights_before_sleep`` task.
         """
+        import inspect
         import json
         import os
 
@@ -379,10 +447,22 @@ class Behavior1KBenchmark(StepBenchmark):
             activity_definition_id=task.activity_definition_id,
             activity_instance_id=instance_id,
         )
-        tro_file_path = os.path.join(
-            get_task_instance_path(scene_model),
-            f"json/{scene_model}_task_{task.activity_name}_instances/{tro_filename}-tro_state.json",
-        )
+        if "mode" in inspect.signature(get_task_instance_path).parameters:  # v3.9+
+            tro_file_path = get_task_instance_path(
+                scene_model,
+                f"{scene_model}_task_{task.activity_name}_instances/{tro_filename}-tro_state",
+                mode=self._task_instance_mode,
+            )
+            if tro_file_path is None:
+                raise FileNotFoundError(
+                    f"BEHAVIOR-1K instance {instance_id} ({self._task_instance_mode}) not found for "
+                    f"{task.activity_name} in scene {scene_model}"
+                )
+        else:  # ≤ v3.7.x
+            tro_file_path = os.path.join(
+                get_task_instance_path(scene_model),
+                f"json/{scene_model}_task_{task.activity_name}_instances/{tro_filename}-tro_state.json",
+            )
         with open(tro_file_path, "r") as f:
             tro_state = recursively_convert_to_torch(json.load(f))
 
@@ -391,13 +471,19 @@ class Behavior1KBenchmark(StepBenchmark):
             if tro_key == "robot_poses":
                 if robot is None:
                     raise RuntimeError("BEHAVIOR-1K _load_task_instance: robot 'robot_r1' not found in scene")
+                # ≤ v3.7.x files key poses by exact model name ("R1Pro"); v3.9+ lowercases and may
+                # provide a generic "robot" entry.  Case-insensitive match covers both.
+                poses_by_model = {str(k).lower(): v for k, v in tro_substate.items()}
                 model_name = getattr(robot, "model_name", None) or getattr(robot, "model", None)
-                if model_name not in tro_substate:
+                for candidate in ("robot", str(model_name).lower()):
+                    if candidate in poses_by_model:
+                        pose0 = poses_by_model[candidate][0]
+                        break
+                else:
                     raise KeyError(
                         f"BEHAVIOR-1K instance {instance_id}: no presampled robot pose "
-                        f"for robot.model_name={model_name!r}; keys={list(tro_substate)}"
+                        f"for robot model {model_name!r}; keys={list(tro_substate)}"
                     )
-                pose0 = tro_substate[model_name][0]
                 robot.set_position_orientation(pose0["position"], pose0["orientation"])
                 env.scene.write_task_metadata(key=tro_key, data=tro_substate)
             else:
@@ -446,7 +532,7 @@ class Behavior1KBenchmark(StepBenchmark):
         return StepResult(obs=obs, reward=float(reward), done=done, info=info)
 
     def _extract_frame(self, raw_obs: Any) -> np.ndarray | None:
-        from omnigibson.learning.utils.eval_utils import flatten_obs_dict
+        flatten_obs_dict = _import_eval_utils().flatten_obs_dict
 
         flat = flatten_obs_dict(raw_obs)
         for cam in self._camera_names:
@@ -463,7 +549,7 @@ class Behavior1KBenchmark(StepBenchmark):
         return None
 
     def make_obs(self, raw_obs: Any, task: Task) -> Observation:
-        from omnigibson.learning.utils.eval_utils import flatten_obs_dict
+        flatten_obs_dict = _import_eval_utils().flatten_obs_dict
 
         flat = flatten_obs_dict(raw_obs)
 

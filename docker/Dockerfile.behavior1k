@@ -5,8 +5,51 @@
 # at runtime under /app/BEHAVIOR-1K/datasets.
 #
 # Hardware requirements: NVIDIA GPU (RTX 2070+), 8 GB+ VRAM, Vulkan ICD.
+#
+# ── Version selection ───────────────────────────────────────────────
+# Isaac Sim / Python / torch / BEHAVIOR-1K versions are build args, but
+# they only work in matched sets: Isaac Sim wheels are tied to one
+# CPython ABI (4.5→cp310, 5.x→cp311, 6.x→cp312) and OmniGibson
+# hard-asserts the Isaac Sim version against its KIT_FILES whitelist
+# (omnigibson/simulator.py), so mixing combos fails at simulator boot.
+#
+#   combo             ISAAC_SIM_VERSION  PYTHON_VERSION  TORCH_VERSION(+BACKEND)  BEHAVIOR1K_REF
+#   default           6.0.1.0            3.12            2.7.0 (cu128)            6.0.1-capable fork¹
+#   upstream v3.9.x   5.1.0.0            3.11            2.7.0 (cu128)            v3.9.1
+#   legacy (4.5)      4.5.0.0            3.10.14²        2.6.0 (cu124)            v3.7.2
+#
+# ¹ No stock StanfordVL release supports Isaac Sim 6.0.x yet (v3.9.1
+#   whitelists only 5.1.0).  The default targets a BEHAVIOR-1K tree
+#   carrying the 6.0.1 kit file + compat shims, supplied as a local
+#   checkout via the `behavior1k-src` build context:
+#     docker/build.sh behavior1k --accept-license behavior1k \
+#         --behavior1k-src ~/workspace/BEHAVIOR-1K
+#   Building the default WITHOUT such a tree produces an image that
+#   installs fine but crashes at simulator boot with
+#   "Isaac Sim version must be one of [(5, 1, 0)]".
+# ² Pass 3.10.14 exactly, not 3.10: the 3.10.20 conda-forge rebuild
+#   (Jun 2026, GCC 14.3) is miscompiled — ~30-40% of processes die
+#   nondeterministically with corruption-style errors ("ValueError:
+#   too many values to unpack (expected 0)" from ``re.compile``),
+#   which kills the omnigibson import.
 
 ARG BASE_IMAGE=ghcr.io/allenai/vla-evaluation-harness/base:latest
+
+# ── BEHAVIOR-1K source (git clone, or local tree via build context) ─
+# The `behavior1k-src` stage below is a *named build context* hook:
+# passing ``--build-context behavior1k-src=<dir>`` replaces the stage
+# with that directory and the clone never runs.  docker/build.sh
+# ``--behavior1k-src <repo>`` wires this up from a git archive of the
+# checkout (tracked files only — no .git, no untracked datasets).
+FROM ${BASE_IMAGE} AS behavior1k-fetch
+ARG BEHAVIOR1K_REPO=https://github.com/StanfordVL/BEHAVIOR-1K.git
+ARG BEHAVIOR1K_REF=v3.9.1
+RUN git clone --depth 1 --branch "${BEHAVIOR1K_REF}" "${BEHAVIOR1K_REPO}" /src \
+    && rm -rf /src/.git
+
+FROM scratch AS behavior1k-src
+COPY --from=behavior1k-fetch /src /
+
 FROM ${BASE_IMAGE}
 
 # Build-time license confirmation.  The user must explicitly opt in
@@ -23,7 +66,7 @@ RUN if [ "$ACCEPT_NVIDIA_EULA" != "YES" ]; then \
         echo ""; \
         echo "Read the EULAs above, then re-run with:"; \
         echo "  docker build --build-arg ACCEPT_NVIDIA_EULA=YES ..."; \
-        echo "  (or: docker/build.sh behavior1k --accept-nvidia-eula)"; \
+        echo "  (or: docker/build.sh behavior1k --accept-license behavior1k)"; \
         echo "============================================================"; \
         exit 1; \
     fi
@@ -33,75 +76,66 @@ ENV OMNIGIBSON_HEADLESS=1 \
     ACCEPT_EULA=Y \
     PRIVACY_CONSENT=Y
 
-# ── Conda environment (Python 3.10 — required by Isaac Sim 4.5.0) ──
-RUN conda create -n behavior python=3.10 pip -y && conda clean -afy
+# ── Conda environment (Python must match the Isaac Sim wheel ABI) ──
+# See the combo table at the top; for the legacy 4.5 combo pass
+# PYTHON_VERSION=3.10.14 exactly (footnote ²).
+ARG PYTHON_VERSION=3.12
+RUN conda create -n behavior python=${PYTHON_VERSION} pip -y && conda clean -afy
 SHELL ["conda", "run", "-n", "behavior", "/bin/bash", "-c"]
 
 # ── OmniGibson setup prerequisites ──────────────────────────────────
 RUN uv pip install --no-cache-dir "numpy<2" "setuptools<=79"
 
-# ── PyTorch 2.6.0 + CUDA 12.4 ───────────────────────────────────────
+# ── PyTorch ─────────────────────────────────────────────────────────
+ARG TORCH_VERSION=2.7.0
+ARG TORCHVISION_VERSION=0.22.0
+ARG TORCHAUDIO_VERSION=2.7.0
+ARG TORCH_BACKEND=cu128
 RUN uv pip install --no-cache-dir \
-        "torch==2.6.0" "torchvision==0.21.0" "torchaudio==2.6.0" \
-        --torch-backend cu124
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+        "torchaudio==${TORCHAUDIO_VERSION}" \
+        --torch-backend ${TORCH_BACKEND}
 
-# ── Isaac Sim 4.5.0 from the NVIDIA pip index ───────────────────────
-# Full package list mirrors BEHAVIOR-1K setup.sh `install_isaac_packages`.
-# Installing only the metapackage (isaacsim) leaves
-# `isaacsim.simulation_app` unimportable at runtime.
+# ── Isaac Sim from the NVIDIA pip index ─────────────────────────────
+# ``[all,extscache]`` mirrors BEHAVIOR-1K setup.sh — it expands to the
+# full isaacsim-* sub-package set (installing only the bare metapackage
+# leaves ``isaacsim.simulation_app`` unimportable at runtime) plus the
+# matching omniverse-kit pin where one is needed (4.5/5.x; 6.x bundles
+# kit inside isaacsim-kernel).
 # unsafe-best-match: uv's default first-index strategy pins each name to
-# pypi.nvidia.com, which lacks omniverse-kit==106.5.0.162521 (pypi.org only).
-# Everything here is exact-pinned, so cross-index resolution is safe.
+# pypi.nvidia.com, which lacks some exact pins (e.g. 4.5's
+# omniverse-kit==106.5.0.162521 lives on pypi.org only).  Everything
+# resolves to exact-pinned wheels, so cross-index resolution is safe.
+# prerelease=allow: isaacsim-core 6.0.1.0 pins the transitive dep
+# tinyobjloader==2.0.0rc13, and uv rejects pre-releases it didn't ask
+# for by default.
+ARG ISAAC_SIM_VERSION=6.0.1.0
 RUN uv pip install --no-cache-dir \
         --index-strategy unsafe-best-match \
-        "omniverse-kit==106.5.0.162521" \
-        "isaacsim-kernel==4.5.0.0" \
-        "isaacsim-app==4.5.0.0" \
-        "isaacsim-core==4.5.0.0" \
-        "isaacsim-gui==4.5.0.0" \
-        "isaacsim-utils==4.5.0.0" \
-        "isaacsim-storage==4.5.0.0" \
-        "isaacsim-asset==4.5.0.0" \
-        "isaacsim-sensor==4.5.0.0" \
-        "isaacsim-robot-motion==4.5.0.0" \
-        "isaacsim-robot==4.5.0.0" \
-        "isaacsim-benchmark==4.5.0.0" \
-        "isaacsim-code-editor==4.5.0.0" \
-        "isaacsim-ros1==4.5.0.0" \
-        "isaacsim-cortex==4.5.0.0" \
-        "isaacsim-example==4.5.0.0" \
-        "isaacsim-replicator==4.5.0.0" \
-        "isaacsim-rl==4.5.0.0" \
-        "isaacsim-robot-setup==4.5.0.0" \
-        "isaacsim-ros2==4.5.0.0" \
-        "isaacsim-template==4.5.0.0" \
-        "isaacsim-test==4.5.0.0" \
-        "isaacsim==4.5.0.0" \
-        "isaacsim-extscache-physics==4.5.0.0" \
-        "isaacsim-extscache-kit==4.5.0.0" \
-        "isaacsim-extscache-kit-sdk==4.5.0.0" \
+        --prerelease=allow \
+        "isaacsim[all,extscache]==${ISAAC_SIM_VERSION}" \
         --extra-index-url https://pypi.nvidia.com
 
 # Fix the bundled-websockets conflict patched by setup.sh:
 # Isaac Sim's pip_prebundle/websockets shadows our model-server websockets.
 # The site-packages path is deterministic, so a plain `find` does the job
 # without booting isaacsim (which can't import in a non-GPU build context).
-RUN find /opt/conda/envs/behavior/lib/python3.10/site-packages/isaacsim/extscache \
+RUN find /opt/conda/envs/behavior/lib/python*/site-packages/isaacsim/extscache \
         -type d -name websockets -path "*/pip_prebundle/*" \
         -exec rm -rf {} + 2>/dev/null || true
 
-# ── Clone BEHAVIOR-1K (OmniGibson + bddl3 + joylo/gello) ───────────
-ARG BEHAVIOR1K_REF=v3.7.2
-RUN git clone --depth 1 --branch "${BEHAVIOR1K_REF}" \
-        https://github.com/StanfordVL/BEHAVIOR-1K.git /app/BEHAVIOR-1K
+# ── BEHAVIOR-1K (OmniGibson + bddl3 + joylo/gello) ──────────────────
+COPY --from=behavior1k-src / /app/BEHAVIOR-1K
 RUN cd /app/BEHAVIOR-1K && uv pip install --no-cache-dir -e ./bddl3
 RUN cd /app/BEHAVIOR-1K && uv pip install --no-cache-dir -e "./OmniGibson[eval]"
 RUN cd /app/BEHAVIOR-1K && uv pip install --no-cache-dir -e ./joylo
 # Match setup.sh: cffi must be force-reinstalled to 1.17.1 (Isaac Sim
 # bundles a build that conflicts with the conda libffi otherwise).
 RUN uv pip install --no-cache-dir --reinstall cffi==1.17.1
-# OmniGibson deps can pull numpy 2.x, but Isaac Sim still calls np.float_.
-# Force-downgrade at the end with --no-deps so other resolved versions stay put.
+# OmniGibson deps can pull numpy 2.x, but OmniGibson itself (and Isaac
+# Sim 4.5's np.float_ calls) require 1.x.  Force-downgrade at the end
+# with --no-deps so other resolved versions stay put.
 RUN uv pip install --no-cache-dir --no-deps "numpy<2"
 RUN rm -rf /app/BEHAVIOR-1K/.git
 

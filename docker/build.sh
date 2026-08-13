@@ -8,18 +8,29 @@
 #                                                   # opt in to a gated image's licence
 #   docker/build.sh --accept-license behavior1k --accept-license rlbench
 #                                                   # build all + opt in to multiple gated images
+#   docker/build.sh behavior1k --accept-license behavior1k --build-arg ISAAC_SIM_VERSION=4.5.0.0
+#                                                   # forward extra --build-arg pairs verbatim
+#   docker/build.sh behavior1k --accept-license behavior1k --behavior1k-src ~/workspace/BEHAVIOR-1K
+#                                                   # build from a local BEHAVIOR-1K checkout
+#                                                   # (git archive of HEAD — tracked files only)
 set -euo pipefail
 
 TAG="latest"
 BASE_IMAGE=""
 TARGET=""
 ACCEPTED_LICENSES=()
+EXTRA_BUILD_ARGS=()
+BEHAVIOR1K_SRC=""
+BEHAVIOR1K_STAGE_DIR=""
+trap '[[ -z "$BEHAVIOR1K_STAGE_DIR" ]] || rm -rf "$BEHAVIOR1K_STAGE_DIR"' EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tag)              TAG="$2"; shift 2 ;;
     --base-image)       BASE_IMAGE="$2"; shift 2 ;;
     --accept-license)   ACCEPTED_LICENSES+=("$2"); shift 2 ;;
+    --build-arg)        EXTRA_BUILD_ARGS+=(--build-arg "$2"); shift 2 ;;
+    --behavior1k-src)   BEHAVIOR1K_SRC="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,/^[^#]/{ s/^# \?//p; }' "$0"
       exit 0 ;;
@@ -97,6 +108,19 @@ build_image() {
       return 0
     fi
     build_args+=(--build-arg "${arg_name}=YES")
+  fi
+
+  build_args+=("${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"}")
+
+  # --behavior1k-src: stage a git archive of the local checkout (tracked
+  # files only — leaves out .git and the multi-GB untracked datasets/)
+  # and hand it to the Dockerfile's `behavior1k-src` build context,
+  # which replaces the default `git clone` of BEHAVIOR1K_REF.
+  if [[ "$name" == "behavior1k" && -n "$BEHAVIOR1K_SRC" ]]; then
+    BEHAVIOR1K_STAGE_DIR="$(mktemp -d)"
+    echo "Staging BEHAVIOR-1K source from ${BEHAVIOR1K_SRC} (git archive HEAD)..."
+    git -C "$BEHAVIOR1K_SRC" archive HEAD | tar -x -C "$BEHAVIOR1K_STAGE_DIR"
+    build_args+=(--build-context "behavior1k-src=${BEHAVIOR1K_STAGE_DIR}")
   fi
 
   echo "========================================="

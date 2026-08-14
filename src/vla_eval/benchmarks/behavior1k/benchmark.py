@@ -117,6 +117,13 @@ R1PRO_CAMERAS: dict[str, str] = {
 }
 
 
+def _resize_nn(img: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Nearest-neighbour resize without an OpenCV/PIL dependency."""
+    ys = (np.arange(h) * img.shape[0]) // h
+    xs = (np.arange(w) * img.shape[1]) // w
+    return img[ys][:, xs]
+
+
 def _humanize(task_name: str) -> str:
     """``"turning_on_radio"`` → ``"turning on radio"``."""
     return task_name.replace("_", " ")
@@ -540,9 +547,16 @@ class Behavior1KBenchmark(StepBenchmark):
         return StepResult(obs=obs, reward=float(reward), done=done, info=info)
 
     def _extract_frame(self, raw_obs: Any) -> np.ndarray | None:
+        """Composite every available camera into one video frame.
+
+        Layout: the first camera (head) full-height on the left, the remaining
+        cameras (wrists) stacked vertically in a right-hand column, resized to
+        share the primary frame's height.
+        """
         flatten_obs_dict = _import_eval_utils().flatten_obs_dict
 
         flat = flatten_obs_dict(raw_obs)
+        frames: list[np.ndarray] = []
         for cam in self._camera_names:
             key = R1PRO_CAMERAS[cam] + RGB_SUFFIX
             value = flat.get(key)
@@ -553,8 +567,20 @@ class Behavior1KBenchmark(StepBenchmark):
             arr = np.asarray(value, dtype=np.uint8)
             if arr.ndim == 3 and arr.shape[-1] == 4:
                 arr = arr[..., :3]
-            return np.ascontiguousarray(arr)
-        return None
+            frames.append(arr)
+        if not frames:
+            return None
+        if len(frames) == 1:
+            return np.ascontiguousarray(frames[0])
+
+        primary, rest = frames[0], frames[1:]
+        height = primary.shape[0]
+        tile_h = height // len(rest)
+        tiles = [_resize_nn(f, tile_h, max(1, round(f.shape[1] * tile_h / f.shape[0]))) for f in rest]
+        column = np.zeros((height, max(t.shape[1] for t in tiles), 3), dtype=np.uint8)
+        for i, tile in enumerate(tiles):
+            column[i * tile_h : i * tile_h + tile.shape[0], : tile.shape[1]] = tile
+        return np.ascontiguousarray(np.concatenate([primary, column], axis=1))
 
     def make_obs(self, raw_obs: Any, task: Task) -> Observation:
         flatten_obs_dict = _import_eval_utils().flatten_obs_dict

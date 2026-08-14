@@ -321,6 +321,14 @@ class Behavior1KBenchmark(StepBenchmark):
         from hydra.utils import instantiate
         from omegaconf import OmegaConf
 
+        # v3.9+: ``Environment.close()`` is a no-op, so after a task switch the previous
+        # scene is still loaded and og.sim is still playing — a fresh ``og.Environment()``
+        # dies with "Simulator must be stopped before loading scene!".  ``og.clear()``
+        # wipes the stage and relaunches og.sim in its initial (stopped) state.  It must
+        # run here, inside the signal-handler patch, because relaunching registers SIGINT.
+        if og.sim is not None and og.sim.scenes:
+            og.clear()
+
         og_teleop_cfg, og_teleop_utils = _import_og_teleop()
         eval_utils = _import_eval_utils()
 

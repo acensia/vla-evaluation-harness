@@ -207,6 +207,8 @@ class Behavior1KBenchmark(StepBenchmark):
         env_wrapper_target: str = "omnigibson.envs.env_wrapper.EnvironmentWrapper",
         task_instance_id: int | list[int] | None = None,
         task_instance_mode: str = "public_test",
+        grasp_window: float | None = None,
+        demo_parity_sensors: bool = True,
     ) -> None:
         super().__init__()
         if tasks is not None:
@@ -233,6 +235,11 @@ class Behavior1KBenchmark(StepBenchmark):
             self._task_instance_ids = [int(i) for i in task_instance_id]
 
         self._task_instance_mode = task_instance_mode
+        # None = keep the stack's default (0.3 on v3.9 — what the 2026 demos were
+        # collected under). The old hard-coded 0.75 made assisted grasping 2.5x
+        # harder than the demo-collection environment.
+        self._grasp_window = grasp_window
+        self._demo_parity_sensors = demo_parity_sensors
 
         self._env: Any = None
         self._current_task_name: str | None = None
@@ -256,8 +263,9 @@ class Behavior1KBenchmark(StepBenchmark):
         gm.HEADLESS = True
         gm.USE_GPU_DYNAMICS = False
         gm.ENABLE_TRANSITION_RULES = True
-        with macros.unlocked():
-            macros.robots.manipulation_robot.GRASP_WINDOW = 0.75
+        if self._grasp_window is not None:
+            with macros.unlocked():
+                macros.robots.manipulation_robot.GRASP_WINDOW = self._grasp_window
 
         self._ensure_assets(Path(gm.DATA_PATH))
         self._available_tasks = og_teleop_utils.load_available_tasks()
@@ -342,6 +350,22 @@ class Behavior1KBenchmark(StepBenchmark):
         # official eval's overrides.
         robot_cfg["obs_modalities"] = ["proprio", "rgb"]
         robot_cfg["proprio_obs"] = list(eval_utils.PROPRIOCEPTION_INDICES["R1Pro"].keys())
+        if self._demo_parity_sensors:
+            # Match the demo-collection render settings (OmniGibson
+            # scripts/learning/replay_obs.py, which produced 2026-challenge-demos):
+            # wrists 480 sq at the default ~63 deg HFOV, zed head cam 720 sq at
+            # horizontal_aperture 40.0 (~99 deg HFOV). Without this, r1pro.yaml's
+            # eval defaults render all cams 1080 sq at ~63 deg — a severe visual
+            # domain shift for any policy trained on the challenge demos (the
+            # official Evaluator patches the aperture + resolutions too, via
+            # EVAL_HEAD_HORIZONTAL_APERTURE and RGBDFullResWrapper).
+            sensor_config = robot_cfg.setdefault("sensor_config", {})
+            sensor_config.setdefault("VisionSensor", {}).setdefault("sensor_kwargs", {}).update(
+                {"image_height": 480, "image_width": 480}
+            )
+            sensor_config.setdefault("zed_link:Camera:0", {}).setdefault("sensor_kwargs", {}).update(
+                {"horizontal_aperture": 40.0, "image_height": 720, "image_width": 720}
+            )
         cfg["robots"] = [robot_cfg]
 
         if self._max_steps is not None:
@@ -349,6 +373,10 @@ class Behavior1KBenchmark(StepBenchmark):
         cfg["task"]["include_obs"] = False
 
         env = og.Environment(configs=cfg)
+        # Teleop collection, demo replay, and the official Evaluator all pin the
+        # base mass (joylo og_robot.py / evaluator.py); the base is velocity-
+        # controlled, so whole-body dynamics diverge without it.
+        env.robots[0].base_footprint_link.mass = 250.0
         wrapper_cfg = OmegaConf.create({"_target_": self._env_wrapper_target})
         env = instantiate(wrapper_cfg, env=env)
         return env

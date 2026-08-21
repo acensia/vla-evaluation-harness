@@ -195,7 +195,9 @@ class Behavior1KBenchmark(StepBenchmark):
             instances by mode); ≤ v3.7.x has a single instance directory and ignores this.
     """
 
-    _ALL_RECORD_FIELDS = frozenset({"reward", "done", "terminated", "truncated", "success"})
+    _ALL_RECORD_FIELDS = frozenset(
+        {"reward", "done", "terminated", "truncated", "success", "action", "proprio", "wall_time", "task_instance_id"}
+    )
 
     def __init__(
         self,

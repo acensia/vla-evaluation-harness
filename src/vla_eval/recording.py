@@ -392,7 +392,12 @@ class EpisodeRecorder:
         self._steps: dict[int, dict[str, Any]] = {}
         self._next_step = 0
         self._closed = False
-        self._video: Any = None
+        # Video streams keyed by camera name (None = the default stream). Opened
+        # lazily on the first frame so per-camera streams exist only for cameras
+        # the benchmark actually records; a failed open is latched as None.
+        self._videos: dict[str | None, Any] = {}
+        self._video_enabled = False
+        self._video_fps = video_fps
         # step_fields=None → record everything in ``allowed_fields`` (or
         # everything, if both are None). Explicit empty list = record nothing.
         allowed = frozenset(allowed_fields) if allowed_fields is not None else None
@@ -410,19 +415,7 @@ class EpisodeRecorder:
                 if unknown:
                     raise ValueError(f"Unknown step_fields: {sorted(unknown)}. Valid: {sorted(allowed)}")
             self._step_fields = requested
-        if record_video:
-            from vla_eval.benchmarks.video import EpisodeVideoRecorder
-
-            self._video = EpisodeVideoRecorder(
-                output_dir=self._output_dir,
-                filename=filename_stem + ".mp4",
-                fps=video_fps,
-            )
-            try:
-                self._video.start(self._filename_context)
-            except Exception:
-                logger.exception("EpisodeVideoRecorder.start failed; video disabled for this episode")
-                self._video = None
+        self._video_enabled = record_video
 
     # -- Identifiers -------------------------------------------------------
 
@@ -449,12 +442,34 @@ class EpisodeRecorder:
 
     # -- Capture API -------------------------------------------------------
 
-    def record_video(self, frame: "np.ndarray | None") -> None:
-        """Append one frame to the per-episode mp4. ``None`` is a no-op so
-        benchmarks can pass ``self._extract_frame(obs)`` directly."""
-        if frame is None or self._video is None:
+    def record_video(self, frame: "np.ndarray | None", camera: str | None = None) -> None:
+        """Append one frame to a per-episode mp4 — one stream per ``camera``,
+        ``None`` selecting the default stream (filename ``<stem>.mp4``; named
+        streams get ``<stem>_<camera>.mp4``). ``frame=None`` is a no-op so
+        benchmarks can pass extracted frames directly."""
+        if frame is None or not self._video_enabled:
             return
-        self._video.record(frame)
+        if camera not in self._videos:
+            self._videos[camera] = self._open_video_stream(camera)
+        stream = self._videos[camera]
+        if stream is not None:
+            stream.record(frame)
+
+    def _open_video_stream(self, camera: str | None) -> Any:
+        from vla_eval.benchmarks.video import EpisodeVideoRecorder
+
+        suffix = ".mp4" if camera is None else f"_{camera}.mp4"
+        stream = EpisodeVideoRecorder(
+            output_dir=self._output_dir,
+            filename=self._filename_stem + suffix,
+            fps=self._video_fps,
+        )
+        try:
+            stream.start(self._filename_context)
+        except Exception:
+            logger.exception("EpisodeVideoRecorder.start failed; video stream %r disabled for this episode", camera)
+            return None
+        return stream
 
     def record_step(self, **fields: Any) -> None:
         """``step_fields`` filters caller keys; ``step`` kwarg overrides
@@ -485,14 +500,16 @@ class EpisodeRecorder:
             return
         self._closed = True
 
-        if self._video is not None:
+        for camera, stream in self._videos.items():
+            if stream is None:
+                continue
             try:
-                self._video.save(status=status)
+                stream.save(status=status)
             except FileExistsError as exc:
                 logger.warning("Episode video already exists: %s", exc)
             except Exception:
-                logger.exception("video.save failed for sid=%s eid=%s", self._sid, self._eid)
-            self._video = None
+                logger.exception("video.save failed for sid=%s eid=%s camera=%r", self._sid, self._eid, camera)
+        self._videos = {}
 
         try:
             jsonl_name = (self._filename_stem + ".jsonl").format(status=status, **self._filename_context)
@@ -540,7 +557,7 @@ class NullEpisodeRecorder(EpisodeRecorder):
 
     def __init__(self) -> None:  # type: ignore[override]
         self._closed = True
-        self._video = None
+        self._videos = {}
         self._steps = {}
 
     @property
@@ -563,7 +580,7 @@ class NullEpisodeRecorder(EpisodeRecorder):
     def db_path(self) -> str:  # type: ignore[override]
         return ""
 
-    def record_video(self, frame: "np.ndarray | None") -> None:  # type: ignore[override]
+    def record_video(self, frame: "np.ndarray | None", camera: str | None = None) -> None:  # type: ignore[override]
         pass
 
     def record_step(self, **fields: Any) -> None:  # type: ignore[override]

@@ -117,13 +117,6 @@ R1PRO_CAMERAS: dict[str, str] = {
 }
 
 
-def _resize_nn(img: np.ndarray, h: int, w: int) -> np.ndarray:
-    """Nearest-neighbour resize without an OpenCV/PIL dependency."""
-    ys = (np.arange(h) * img.shape[0]) // h
-    xs = (np.arange(w) * img.shape[1]) // w
-    return img[ys][:, xs]
-
-
 def _humanize(task_name: str) -> str:
     """``"turning_on_radio"`` → ``"turning on radio"``."""
     return task_name.replace("_", " ")
@@ -451,11 +444,12 @@ class Behavior1KBenchmark(StepBenchmark):
         # placements may diverge from a particular demo.  When a list is provided, sweep instances by
         # ``episode_idx`` so consecutive episodes hit different recorded states (the 50-task ×
         # 10-instance challenge protocol).
+        instance_id: int | None = None
         if self._task_instance_ids is not None:
             episode_idx = int(task.get("episode_idx", 0))
             instance_id = self._task_instance_ids[episode_idx % len(self._task_instance_ids)]
             obs = self._load_task_instance(instance_id)
-        self._recorder.record_video(self._extract_frame(obs))
+        self._record_obs(obs, task_instance_id=instance_id)
         return obs
 
     def _load_task_instance(self, instance_id: int) -> Any:
@@ -563,8 +557,9 @@ class Behavior1KBenchmark(StepBenchmark):
         done_info = info.get("done") or {}
         success = bool(done_info.get("success", False))
 
-        self._recorder.record_video(self._extract_frame(obs))
-        self._recorder.record_step(
+        self._record_obs(
+            obs,
+            action=tensor.tolist(),
             reward=float(reward),
             done=done,
             terminated=bool(terminated),
@@ -574,20 +569,20 @@ class Behavior1KBenchmark(StepBenchmark):
 
         return StepResult(obs=obs, reward=float(reward), done=done, info=info)
 
-    def _extract_frame(self, raw_obs: Any) -> np.ndarray | None:
-        """Composite every available camera into one video frame.
+    def _record_obs(self, raw_obs: Any, **step_fields: Any) -> None:
+        """Record one native-resolution video frame per camera plus ONE step row.
 
-        Layout: the first camera (head) full-height on the left, the remaining
-        cameras (wrists) stacked vertically in a right-hand column, resized to
-        share the primary frame's height.
+        The step row carries the caller's fields (action/reward/... from ``step()``,
+        instance info from ``reset()``) field-unioned with the post-observation 61-D
+        proprio and a wall-clock timestamp. Exactly one ``record_step`` call per env
+        tick keeps step_ids aligned: row 0 = pre-action state, row k>=1 = the action
+        applied at tick k-1 plus the state it produced.
         """
         flatten_obs_dict = _import_eval_utils().flatten_obs_dict
 
         flat = flatten_obs_dict(raw_obs)
-        frames: list[np.ndarray] = []
         for cam in self._camera_names:
-            key = R1PRO_CAMERAS[cam] + RGB_SUFFIX
-            value = flat.get(key)
+            value = flat.get(R1PRO_CAMERAS[cam] + RGB_SUFFIX)
             if value is None:
                 continue
             if hasattr(value, "cpu"):
@@ -595,20 +590,14 @@ class Behavior1KBenchmark(StepBenchmark):
             arr = np.asarray(value, dtype=np.uint8)
             if arr.ndim == 3 and arr.shape[-1] == 4:
                 arr = arr[..., :3]
-            frames.append(arr)
-        if not frames:
-            return None
-        if len(frames) == 1:
-            return np.ascontiguousarray(frames[0])
+            self._recorder.record_video(np.ascontiguousarray(arr), camera=cam)
 
-        primary, rest = frames[0], frames[1:]
-        height = primary.shape[0]
-        tile_h = height // len(rest)
-        tiles = [_resize_nn(f, tile_h, max(1, round(f.shape[1] * tile_h / f.shape[0]))) for f in rest]
-        column = np.zeros((height, max(t.shape[1] for t in tiles), 3), dtype=np.uint8)
-        for i, tile in enumerate(tiles):
-            column[i * tile_h : i * tile_h + tile.shape[0], : tile.shape[1]] = tile
-        return np.ascontiguousarray(np.concatenate([primary, column], axis=1))
+        proprio = flat.get(PROPRIO_KEY)
+        if proprio is not None:
+            if hasattr(proprio, "cpu"):
+                proprio = proprio.cpu().numpy()
+            step_fields["proprio"] = np.asarray(proprio, dtype=np.float32).tolist()
+        self._recorder.record_step(wall_time=time.time(), **step_fields)
 
     def make_obs(self, raw_obs: Any, task: Task) -> Observation:
         flatten_obs_dict = _import_eval_utils().flatten_obs_dict

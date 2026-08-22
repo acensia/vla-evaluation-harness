@@ -532,7 +532,9 @@ class Behavior1KBenchmark(StepBenchmark):
         for _ in range(25):
             og.sim.step_physics()
             for entity in task.object_scope.values():
-                if entity is not None and not getattr(entity, "is_system", False) and getattr(entity, "exists", True):
+                # hasattr guard: v3.9 particle systems (e.g. MacroVisualParticleSystem in
+                # clean_*/wash_* tasks) sit in object_scope without is_system OR keep_still.
+                if entity is not None and getattr(entity, "exists", True) and hasattr(entity, "keep_still"):
                     entity.keep_still()
 
         env.scene.update_initial_file()

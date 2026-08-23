@@ -175,6 +175,10 @@ class Behavior1KBenchmark(StepBenchmark):
         max_steps: Per-episode step cap.  ``None`` keeps OmniGibson's default (5000 in
             ``generate_basic_environment_config``).
         send_proprio: Include the R1Pro proprio vector (``robot_r1::proprio``, 256-D) in observations.
+        send_base_yaw: Append ``[sin(base_yaw), cos(base_yaw)]`` to ``states`` (61-D → 63-D) so the
+            pi behavior server can restore the 2025 odom-frame ``base_qvel`` convention (see
+            docs/pi-behavior/issues/base-qvel-frame-mismatch.md). Off by default: a 61-D state is
+            passed through by that server unchanged, and other servers expect exactly 61-D.
         camera_names: Which cameras to forward to the model server.  Defaults to all three
             (``head``, ``left_wrist``, ``right_wrist``).
         env_wrapper_target: Hydra ``_target_`` for the env wrapper.  By default we use OmniGibson's
@@ -205,6 +209,7 @@ class Behavior1KBenchmark(StepBenchmark):
         partial_scene_load: bool = True,
         max_steps: int | None = None,
         send_proprio: bool = False,
+        send_base_yaw: bool = False,
         camera_names: list[str] | None = None,
         env_wrapper_target: str = "omnigibson.envs.env_wrapper.EnvironmentWrapper",
         task_instance_id: int | list[int] | None = None,
@@ -221,6 +226,7 @@ class Behavior1KBenchmark(StepBenchmark):
         self._partial_scene_load = partial_scene_load
         self._max_steps = max_steps
         self._send_proprio = send_proprio
+        self._send_base_yaw = send_base_yaw
         self._camera_names = camera_names or list(R1PRO_CAMERAS.keys())
         unknown_cams = [c for c in self._camera_names if c not in R1PRO_CAMERAS]
         if unknown_cams:
@@ -632,9 +638,33 @@ class Behavior1KBenchmark(StepBenchmark):
             if proprio is not None:
                 if hasattr(proprio, "cpu"):
                     proprio = proprio.cpu().numpy()
-                out["states"] = np.asarray(proprio, dtype=np.float32)
+                states = np.asarray(proprio, dtype=np.float32)
+                if self._send_base_yaw:
+                    states = np.concatenate([states, self._base_yaw_sincos()])
+                out["states"] = states
 
         return out
+
+    def _base_yaw_sincos(self) -> np.ndarray:
+        """``[sin(yaw), cos(yaw)]`` of the robot base in the world frame.
+
+        Extends the 61-D proprio to the 63-D contract of the pi behavior server
+        (docs/pi-behavior/issues/base-qvel-frame-mismatch.md): v3.9 rotates
+        ``base_qvel`` into the robot frame using this yaw, and the 61-D vector
+        carries no yaw entry, so the server cannot restore the 2025 odom-frame
+        convention unless the client sends it. Yaw is read from the robot's root
+        pose — the same source v3.9's ``_get_base_qvel_for_proprioception`` uses.
+        """
+        if self._env is None or not getattr(self._env, "robots", None):
+            # ``vla-eval test`` stub path: identity yaw keeps the server's
+            # unrotation a no-op instead of crashing on a missing env.
+            return np.array([0.0, 1.0], dtype=np.float32)
+        _, orn = self._env.robots[0].get_position_orientation()
+        if hasattr(orn, "cpu"):
+            orn = orn.cpu().numpy()
+        x, y, z, w = np.asarray(orn, dtype=np.float64).tolist()
+        yaw = np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+        return np.array([np.sin(yaw), np.cos(yaw)], dtype=np.float32)
 
     def check_done(self, step_result: StepResult) -> bool:
         return step_result.done
